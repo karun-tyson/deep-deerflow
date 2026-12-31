@@ -1,64 +1,99 @@
-# Agents (`deerflow/agents/`)
+# Memory (`deerflow/agents/memory/`)
 
-The lead agent factory, its system prompt, the thread state and its reducers.
-Scoped guides: [middlewares](middlewares/AGENTS.md), [memory](memory/AGENTS.md),
-[task continuity](task_continuity/AGENTS.md). Runtime options and state fields
-are in `lead_agent/agent.py` and `thread_state.py`.
+Memory capture, storage, retrieval, prompt injection and the model-driven memory
+tools. `manager.py` defines the backend-neutral `MemoryManager` contract.
+`backends/deermem/` is the default local backend. `backends/mem0/`,
+`backends/openviking/` and `backends/honcho/` are optional remote adapters.
+Configuration fields are defined in the config models; they are not repeated here.
 
 ## Verify
 
 ```bash
 cd backend
-python -m pytest tests -q -k "lead_agent or thread_state or assembly or prompt"
+python -m pytest tests -q -k "memory or deermem or mem0 or honcho or openviking"
+make test-blocking-io
 ```
 
-## Lead agent
+Queue tests use a fake monotonic clock. Backend tests go through the real HTTP
+client or the real storage, because the payload shape is the contract.
 
-- **`make_lead_agent(config)` is the published `langgraph.json` entry point.**
-  Keep its signature and its bare-graph return type. The Gateway calls
-  `assemble_lead_agent`, which also returns the descriptor and the effective
-  model.
-- **Injected skill storage uses the configured sandbox mount.** The lead's
-  catalog, activation and thread sandbox projection share the supplied storage.
-  An embedding host supplies a provider with thread skill isolation and
-  serializes lead runs for the same user and thread.
-- **A consumer unwraps through `runtime/runs/worker.py::_agent_graph`**, because
-  a third-party factory can return a bare graph.
-- **The graph and the assembly descriptor receive the same rendered prompt and
-  the same middleware objects.** Observers then describe the graph that runs.
-- **Skill `allowed_tools` in the descriptor is exported metadata.** It never
-  filters tools. Omitted, declared empty and non-empty are three states.
-- **A custom graph integration supplies the runtime `run_id`.** Without it, the
-  delegation cap counts the thread's whole ledger and logs a warning.
-- **One `SubagentRuntime` is shared per capacity boundary** when you build the
-  graph directly with `create_deerflow_agent`.
+## Identity
 
-## Prompt trust
+- **Resolve the user with `resolve_runtime_user_id(runtime)`** in middleware and
+  tools. Gateway runs and standalone LangGraph runs then land in the same user
+  scope. The server-owned auth identity wins over anything a client sends.
+- **Capture the identity when work is queued.** Extraction runs later on a timer,
+  where no request context exists.
+- **Agent-scoped management is opt-in per backend.** A backend that does not set
+  `supports_agent_scoped_management` answers a scoped request with 501. Silently
+  operating on user-wide data would clear or export the wrong facts.
+- **A scoped import replaces one agent's facts only.** The user's shared summaries
+  stay, even when the payload carries empty summary defaults.
 
-- **Framework authority uses the system channel. Text that a user or a model can
-  influence goes into the sanitized `HumanMessage` data channel.** Do not
-  interpolate an untrusted value into system text; escaping tags does not
-  neutralize an instruction written in natural language.
-- **The locale preference is request-only human data.** The static system prompt
-  stays independent of it, and an explicit language request from the user wins.
-- **`lead_prompt_overlay` is literal operator text.** Do not template-format it or
-  source it from the run context.
+## What may be written
 
-## Thread state
+- **Tool-call intent is not memory.** Every backend excludes assistant tool-call
+  content in all of its representations. A message with an attempted call is not a
+  final response, even when the parsed call list is empty.
+- **Checkpoint messages are never changed.** Locale and other capture metadata are
+  stamped on the queued copies, after PII redaction.
+- **Invalid extraction output is dropped per item.** Filter a bad fact before the
+  storage validation can abort the whole batch. A removal that is paired with a
+  replacement applies only when the replacement passes every write gate.
+- **Keep project extraction scoped to the captured membership.** User edits
+  fence queued writes, and project injection follows memory opt-outs. After
+  the user pool commits, a project write failure consumes the batch. See
+  [project memory](../../../../../../docs/guide/projects.md#project-memory).
+- **Confirmation needs human evidence.** Extraction must not raise confirmation
+  counters from lexical or model hints. Search raises access heat only for the
+  facts it returns.
+- **One eviction path.** Automatic, manual, tool and import writes all use
+  `deermem/core/eviction.py`.
+- **Emergency snapshots and normal updates stay separate.** Normal updates for one
+  conversation coalesce. Snapshots taken before compaction do not, because
+  successive compactions remove different messages.
 
-- **`merge_message_writes` keeps the public `add_messages` behavior in full.**
-  LangGraph's private delta reducer omits part of it and cannot replace it. The
-  differential tests cover the parity.
-- **Reducers encode rules that a plain overwrite breaks**: the active goal
-  survives ordinary updates, and a terminal delegation status is never
-  downgraded. Read the reducer before you write its field.
+## DeerMem storage
 
-## Import hygiene
+- **Facts are one Markdown file each.** `memory.json` holds shared summaries and
+  revision data only. It never holds facts or a fact index.
+- **Writes take the user lock and check revisions.** A snapshot operation reloads
+  and recomputes after a manifest conflict. The Gateway maps the conflict to
+  HTTP 409.
+- **An unreadable file is corruption, not absence.** Skip an entry that was deleted
+  after listing; raise for one that exists and cannot be read. A partial cache is
+  never presented as the complete memory document.
+- **The v1-to-v2 migration is one-way and backs up first.** Delete legacy agent
+  JSON only after the summaries were adopted or shown equal.
+- **The retrieval index is derived data.** It can be rebuilt from the Markdown
+  files at any time. Storage updates it after the durable locks are released, and
+  search falls back to substring matching until a rebuild succeeds. Recreate index
+  files only for SQLite corruption codes; an operational error is not corruption.
+- **A full rebuild reads only the memory buckets.** The host's storage root is
+  the runtime home, which also holds sandbox-writable thread workspaces; walking
+  the whole root would index files a sandbox wrote as the user's memory.
+- **The parsed-document cache is bounded.** A request can name any valid agent,
+  so a per-scope cache without a cap grows for the process lifetime.
+- **Sidecars do not touch canonical files.** Usage, audit and watermark data must
+  not change a fact's timestamps or revisions. User delete and clear remove them.
 
-- **The package roots of `deerflow.agents` and `deerflow.subagents` load the graph
-  and the executor lazily.** A module that needs only a type, a config or a
-  registry imports the concrete submodule. An eager import at the package root
-  pulls the tool graph into every state and schema import.
-- **`deerflow.agents:make_lead_agent` is a real module-level function**, because
-  LangGraph Server resolves factories from the module dictionary. Its heavy
-  imports stay inside the function.
+## Remote backends
+
+- **The read policy covers every read path.** Search, injection, management and
+  export convert provider records inside the same policy boundary. An unknown
+  policy fails closed.
+- **Diagnostics carry no memory content.** Provider payload errors are re-raised
+  with values redacted. Programming errors still propagate.
+- **Do not deduplicate by text.** Honcho capture is incremental by stable source
+  ID. Two messages with the same text and different IDs are both stored.
+- **Reject another owner before any remote call.** The failure policy still
+  decides the turn: a refused write under `log_and_drop` must not fail the run.
+- **Shutdown drains active work** before it closes a client.
+
+## Injection
+
+- Gateway input handling removes forged dynamic-context markers. Only output of
+  the current `DynamicContextMiddleware` establishes what memory a run saw.
+- `memory.injection_enabled: false` and the per-agent opt-out remove the injected
+  block completely. Date reminders and real user messages stay.
+- Gateway startup schedules retrieval warm-up without delaying readiness.

@@ -1,50 +1,37 @@
-from typing import TYPE_CHECKING, Any
+"""Pluggable memory for DeerFlow.
 
-from .features import Next, Prev, RuntimeFeatures
+The shared, backend-agnostic core: the :class:`MemoryManager` contract, the
+:func:`get_memory_manager` singleton factory, and :func:`reset_memory_manager`.
+Backends live under :mod:`backends` (each self-contained, exposing
+``MANAGER_CLASS``); the default DeerMem backend's functional modules live in
+``backends/deermem/core/``. Swap backend = drop a ``backends/<name>/`` folder +
+set ``MemoryConfig.manager_class`` -- nothing else in deer-flow changes.
 
-if TYPE_CHECKING:
-    from langchain_core.runnables import RunnableConfig
+DeerMem-private symbols (``format_memory_for_injection``, ``get_memory_data``,
+``MemoryUpdater``, ``FileMemoryStorage``, ...) are NOT re-exported here -- import
+them directly from ``deerflow.agents.memory.backends.deermem.deermem.core.*``.
+"""
+
+from deerflow.agents.memory.manager import (
+    MemoryConflictError,
+    MemoryCorruptionError,
+    MemoryDuplicateFactIdError,
+    MemoryManager,
+    MemoryManagerError,
+    MemoryReadError,
+    get_memory_manager,
+    memory_read_failures_are_fatal,
+    reset_memory_manager,
+)
 
 __all__ = [
-    "create_deerflow_agent",
-    "RuntimeFeatures",
-    "Next",
-    "Prev",
-    "make_lead_agent",
-    "SandboxState",
-    "DeltaThreadState",
-    "ThreadState",
+    "MemoryManager",
+    "MemoryManagerError",
+    "MemoryReadError",
+    "MemoryConflictError",
+    "MemoryCorruptionError",
+    "MemoryDuplicateFactIdError",
+    "get_memory_manager",
+    "memory_read_failures_are_fatal",
+    "reset_memory_manager",
 ]
-
-
-def make_lead_agent(config: "RunnableConfig") -> Any:
-    """Build the lead graph while keeping package-root imports lightweight.
-
-    LangGraph Server resolves configured graph factories directly from a
-    module's ``__dict__``, so this entrypoint must be a concrete module-level
-    function rather than a value supplied only through ``__getattr__``.
-    """
-    from .lead_agent import make_lead_agent as factory
-    from .lead_agent.prompt import prime_enabled_skills_cache
-
-    prime_enabled_skills_cache()
-    return factory(config)
-
-
-def __getattr__(name: str):
-    if name == "create_deerflow_agent":
-        from .factory import create_deerflow_agent
-
-        globals()[name] = create_deerflow_agent
-        return create_deerflow_agent
-    if name in {"DeltaThreadState", "SandboxState", "ThreadState"}:
-        from .thread_state import DeltaThreadState, SandboxState, ThreadState
-
-        exports = {
-            "DeltaThreadState": DeltaThreadState,
-            "SandboxState": SandboxState,
-            "ThreadState": ThreadState,
-        }
-        globals().update(exports)
-        return exports[name]
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
