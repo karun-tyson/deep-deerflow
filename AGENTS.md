@@ -1,111 +1,64 @@
-# Persistence (`deerflow/persistence/`)
+# Agents (`deerflow/agents/`)
 
-SQL storage for runs, threads, schedules, MCP tasks, batches and extension
-leases on SQLite/PostgreSQL. Models define schema and statuses.
-Follow [migrations](migrations/AGENTS.md) for schema changes. See
-[thread lifecycle](../../../../docs/THREAD_LIFECYCLE.md),
-[MCP control leases](../../../../docs/mcp-control-leases.md),
-[multi-instance settings](../../../../docs/CONFIGURATION.md).
+The lead agent factory, its system prompt, the thread state and its reducers.
+Scoped guides: [middlewares](middlewares/AGENTS.md), [memory](memory/AGENTS.md),
+[task continuity](task_continuity/AGENTS.md). Runtime options and state fields
+are in `lead_agent/agent.py` and `thread_state.py`.
 
 ## Verify
 
 ```bash
 cd backend
-python -m pytest tests -q -k "persistence or repository or scheduled_task or lease or mcp_task or thread_meta"
-make test-blocking-io
+python -m pytest tests -q -k "lead_agent or thread_state or assembly or prompt"
 ```
 
-Set `TEST_POSTGRES_URI` for PostgreSQL tests. Verify query, lock and JSON predicate
-changes on both dialects.
+## Lead agent
 
-## Both dialects
+- **`make_lead_agent(config)` is the published `langgraph.json` entry point.**
+  Keep its signature and its bare-graph return type. The Gateway calls
+  `assemble_lead_agent`, which also returns the descriptor and the effective
+  model.
+- **Injected skill storage uses the configured sandbox mount.** The lead's
+  catalog, activation and thread sandbox projection share the supplied storage.
+  An embedding host supplies a provider with thread skill isolation and
+  serializes lead runs for the same user and thread.
+- **A consumer unwraps through `runtime/runs/worker.py::_agent_graph`**, because
+  a third-party factory can return a bare graph.
+- **The graph and the assembly descriptor receive the same rendered prompt and
+  the same middleware objects.** Observers then describe the graph that runs.
+- **Skill `allowed_tools` in the descriptor is exported metadata.** It never
+  filters tools. Omitted, declared empty and non-empty are three states.
+- **A custom graph integration supplies the runtime `run_id`.** Without it, the
+  delegation cap counts the thread's whole ledger and logs a warning.
+- **One `SubagentRuntime` is shared per capacity boundary** when you build the
+  graph directly with `create_deerflow_agent`.
 
-- **Every JSON-writing engine uses `dumps_json_safe`.** PostgreSQL `jsonb` rejects
-  `NaN` and `Infinity`; SQLite accepts them.
-- **JSON filters agree in memory and both databases.** Distinguish missing from
-  null and booleans from integers. JSON integers may exceed 64 bits; never cast
-  stored numbers to bounded types for comparison.
-- **`BEGIN IMMEDIATE` locks the whole SQLite database for writes.** Do slow work
-  before you open the transaction, and lock only to revalidate and publish.
-  Otherwise unrelated writers fail with `database is locked`.
-- **`FOR UPDATE SKIP LOCKED` does not serialize SQLite readers.** A claim on
-  SQLite reserves the writer before selecting.
-- **Managed subagent updates lock before reading `updated_at`.** Peer registry
-  caches need each committed update to advance that timestamp.
-- **A create-or-update by unique key must survive two first writers.** Both can
-  miss the SELECT. Use the dialect's `on_conflict_do_update`, or roll back and
-  retry it.
-- **Every engine, sync or async, applies `database.postgres_schema` (as
-  `search_path`) and `database.sqlite_synchronous`.** An omission is silent. The
-  skill journal stays `FULL`.
-- **URL normalization never drops an authentication or TLS requirement.** A
-  conflicting or unsupported option is an error.
-- **Create the database only on SQLSTATE `3D000`.** A missing relation, column
-  or role also reads as "does not exist", and a `CREATE DATABASE` retry hides
-  it.
+## Prompt trust
 
-## Bootstrap locks
+- **Framework authority uses the system channel. Text that a user or a model can
+  influence goes into the sanitized `HumanMessage` data channel.** Do not
+  interpolate an untrusted value into system text; escaping tags does not
+  neutralize an instruction written in natural language.
+- **The locale preference is request-only human data.** The static system prompt
+  stays independent of it, and an explicit language request from the user wins.
+- **`lead_prompt_overlay` is literal operator text.** Do not template-format it or
+  source it from the run context.
 
-- **Poll `pg_try_advisory_lock`.** Blocking acquisition can hit the statement
-  timeout while a peer migrates, preventing startup.
-- **Hold the bootstrap lock until the migration thread and unlock finish.**
-  Drain both through cancellation to prevent overlapping migrations or a pooled
-  session keeping the lock.
+## Thread state
 
-## Managed subagent file creation
+- **`merge_message_writes` keeps the public `add_messages` behavior in full.**
+  LangGraph's private delta reducer omits part of it and cannot replace it. The
+  differential tests cover the parity.
+- **Reducers encode rules that a plain overwrite breaks**: the active goal
+  survives ordinary updates, and a terminal delegation status is never
+  downgraded. Read the reducer before you write its field.
 
-Stage and fsync complete definitions before publishing them. The RLock is local
-to one process, so create claims the destination with `os.link` and maps only
-`FileExistsError` to a name conflict. Updates retain `os.replace`. Discard staging
-with best-effort cleanup, preserving the original publication outcome.
+## Import hygiene
 
-## Leases, claims and terminal writes
-
-- **A scan selects candidates; it grants nothing.** After you take the row locks,
-  check status and lease expiry again. The row can have been requeued and
-  reclaimed while recovery waited, also by the same process.
-  Late launch writes require the `attempt_count` generation from `claim_queued_run`.
-- **Check expiry against the database clock after the lock wait.** The
-  transaction-start time is already stale. A lease that expires exactly at scan
-  time is still live.
-- **An owned run write requires the owner and a live lease.** This covers terminal
-  writes and `merge_owned_metadata`. Take the change clock before the run row lock;
-  the documented lock order has no exception.
-- **A heartbeat store declares the owner-fenced keywords explicitly.** A method
-  that accepts `**kwargs` gives no atomic guarantee, so the manager skips the
-  call and reports it. An unsupported owned call fails closed.
-- **These fences are scoped guards.** They cannot tell a deleted and recreated
-  run with the same ID, owner and outcome from the original.
-- **An `ExecutionFence` is data, not authority.** The Gateway binds it to the
-  current plugin and user. When the extension generation is stale, a fenced
-  cancel never falls back to a local cancel.
-- **Conservative batches persist dispatch intent before launch, fenced by the
-  live claim.** Expiry recovery compares the observed marker before requeue.
-- **Batch polls lock only parents with work they can advance or recover.**
-  Unknown outcomes and their dependents stay idle. Committed recovery advances
-  the parent timestamp for clients.
-- **Lease renewal changes the expiry only.** It must not touch `updated_at` or
-  overwrite a cancellation that arrived in between.
-
-## Scheduled tasks and MCP tasks
-
-- **Reactivate tasks only through `ScheduledTaskRepository.update`** so every
-  path checks the end condition.
-- **At most one active occurrence exists per task**, enforced by a unique index.
-  The queue survives a restart, and only a lease-fenced launch calls the Gateway.
-- **Recovery never takes over a live run.** It finalizes an occurrence whose
-  durable run row is already terminal, and it returns expired launch claims to
-  the queue.
-- **Late launch reconciliation keeps a terminal occurrence terminal** when a
-  newer occurrence owns the active slot; attach only `run_id`/`started_at`,
-  since reviving would break the one-active index.
-- **The scheduler is single-instance by default.** Multi-instance mode needs
-  shared PostgreSQL and the settings that startup validates.
-- **Run-history filters are occurrence states**, not task states. Apply the
-  owner check before reading history and the predicates before pagination.
-- **A claimed MCP notification always carries a dispatch event.** A pending
-  snapshot whose condition resolved before delivery is consumed at claim time.
-- **The database is the source of truth for durable MCP tasks.** The agent only
-  submits. The remote handle and the polling stay out of the agent loop.
-- **A paused batch is reconciled but not advanced.** Lease recovery includes a
-  paused parent with expired items, and skips promotion and claiming.
+- **The package roots of `deerflow.agents` and `deerflow.subagents` load the graph
+  and the executor lazily.** A module that needs only a type, a config or a
+  registry imports the concrete submodule. An eager import at the package root
+  pulls the tool graph into every state and schema import.
+- **`deerflow.agents:make_lead_agent` is a real module-level function**, because
+  LangGraph Server resolves factories from the module dictionary. Its heavy
+  imports stay inside the function.

@@ -1,13 +1,50 @@
-"""DeerFlow application persistence layer (SQLAlchemy 2.0 async ORM).
+from typing import TYPE_CHECKING, Any
 
-This module manages DeerFlow's own application data -- runs metadata,
-thread ownership, cron jobs, users. It is completely separate from
-LangGraph's checkpointer, which manages graph execution state.
+from .features import Next, Prev, RuntimeFeatures
 
-Usage:
-    from deerflow.persistence import init_engine, close_engine, get_session_factory
-"""
+if TYPE_CHECKING:
+    from langchain_core.runnables import RunnableConfig
 
-from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine
+__all__ = [
+    "create_deerflow_agent",
+    "RuntimeFeatures",
+    "Next",
+    "Prev",
+    "make_lead_agent",
+    "SandboxState",
+    "DeltaThreadState",
+    "ThreadState",
+]
 
-__all__ = ["close_engine", "get_engine", "get_session_factory", "init_engine"]
+
+def make_lead_agent(config: "RunnableConfig") -> Any:
+    """Build the lead graph while keeping package-root imports lightweight.
+
+    LangGraph Server resolves configured graph factories directly from a
+    module's ``__dict__``, so this entrypoint must be a concrete module-level
+    function rather than a value supplied only through ``__getattr__``.
+    """
+    from .lead_agent import make_lead_agent as factory
+    from .lead_agent.prompt import prime_enabled_skills_cache
+
+    prime_enabled_skills_cache()
+    return factory(config)
+
+
+def __getattr__(name: str):
+    if name == "create_deerflow_agent":
+        from .factory import create_deerflow_agent
+
+        globals()[name] = create_deerflow_agent
+        return create_deerflow_agent
+    if name in {"DeltaThreadState", "SandboxState", "ThreadState"}:
+        from .thread_state import DeltaThreadState, SandboxState, ThreadState
+
+        exports = {
+            "DeltaThreadState": DeltaThreadState,
+            "SandboxState": SandboxState,
+            "ThreadState": ThreadState,
+        }
+        globals().update(exports)
+        return exports[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
